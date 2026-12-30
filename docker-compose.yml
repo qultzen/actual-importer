@@ -1,0 +1,27 @@
+services:
+  actual-importer:
+    build: /mnt/pool/apps/actual-importer
+    container_name: actual-importer
+    restart: unless-stopped
+    environment:
+      # Connection settings
+      ACTUAL_SERVER_URL: "http://actual-server:5006"
+      ACTUAL_PASSWORD: "your-actual-password"
+      ACTUAL_BUDGET_NAME: "My Budget"
+      ACTUAL_ACCOUNT_NAME: "Checking"
+      # Optional: Leave blank if end-to-end encryption is disabled
+      ACTUAL_ENCRYPTION_PASSWORD: ""
+
+      # CSV formatting (Common Norwegian/European defaults: ";" and "%d.%m.%Y")
+      CSV_DELIMITER: ";"
+      CSV_DATE_FORMAT: "%d.%m.%Y"
+      POLL_INTERVAL: "30"
+    volumes:
+      # Map your TrueNAS SMB dataset folder to /imports inside the container
+      - /mnt/pool/shares/budget-imports:/imports
+    networks:
+      - actual-network
+
+networks:
+  actual-network:
+    external: true
