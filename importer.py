@@ -9,6 +9,8 @@ from pathlib import Path
 
 from actual import Actual
 from actual.queries import reconcile_transaction
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers import Observer
 
 # Configure standard logging for Docker stdout
 logging.basicConfig(
@@ -18,32 +20,48 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Configuration loaded from environment variables
+# Connection configuration
 SERVER_URL = os.environ["ACTUAL_SERVER_URL"]
 PASSWORD = os.environ["ACTUAL_PASSWORD"]
 BUDGET_NAME = os.environ["ACTUAL_BUDGET_NAME"]
 ACCOUNT_NAME = os.environ["ACTUAL_ACCOUNT_NAME"]
 ENCRYPTION_PASSWORD = os.getenv("ACTUAL_ENCRYPTION_PASSWORD") or None
 
-# CSV parsing settings (adjust defaults or override via Docker Compose)
-CSV_DELIMITER = os.getenv("CSV_DELIMITER", ",")
-DATE_FORMAT = os.getenv("CSV_DATE_FORMAT", "%Y-%m-%d")
+# CSV formatting & column mapping (set via Docker Compose)
+CSV_DELIMITER = os.getenv("CSV_DELIMITER", ";")
+DATE_FORMAT = os.getenv("CSV_DATE_FORMAT", "%d.%m.%Y")
+COL_DATE = os.getenv("COL_DATE", "Date")
+COL_PAYEE = os.getenv("COL_PAYEE", "Payee")
+COL_NOTES = os.getenv("COL_NOTES", "Notes")
+COL_INFLOW = os.getenv("COL_INFLOW", "Inflow")
+COL_OUTFLOW = os.getenv("COL_OUTFLOW", "Outflow")
+COL_ID = os.getenv("COL_ID", "TransactionID")
 
 WATCH_DIR = Path("/imports")
 ARCHIVE_DIR = WATCH_DIR / "archive"
 ERROR_DIR = WATCH_DIR / "errors"
-POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "30"))
 
 
-def parse_amount(raw_value: str) -> Decimal:
-    """Clean and convert string amounts (supports US and European formats)."""
-    cleaned = raw_value.strip().replace(" ", "")
+def parse_decimal(raw_value: str | None) -> Decimal:
+    """Clean and convert string numbers (supports Norwegian/EU and US formats)."""
+    if not raw_value or not raw_value.strip():
+        return Decimal("0")
+
+    cleaned = raw_value.strip().replace(" ", "").replace("\xa0", "")
     # Handle European format like "1.250,50" -> "1250.50"
     if "," in cleaned and "." in cleaned:
         cleaned = cleaned.replace(".", "").replace(",", ".")
     elif "," in cleaned:
         cleaned = cleaned.replace(",", ".")
+
     return Decimal(cleaned)
+
+
+def calculate_net_amount(row: dict[str, str]) -> Decimal:
+    """Compute signed transaction amount from separate inflow and outflow columns."""
+    inflow = abs(parse_decimal(row.get(COL_INFLOW)))
+    outflow = abs(parse_decimal(row.get(COL_OUTFLOW)))
+    return inflow - outflow
 
 
 def process_csv(file_path: Path) -> None:
@@ -62,12 +80,12 @@ def process_csv(file_path: Path) -> None:
             for row_num, row in enumerate(reader, start=2):
                 try:
                     tx_date = datetime.strptime(
-                        row["Date"].strip(), DATE_FORMAT
+                        row[COL_DATE].strip(), DATE_FORMAT
                     ).date()
-                    amount = parse_amount(row["Amount"])
-                    payee = row.get("Payee", "").strip()
-                    notes = row.get("Notes", "").strip()
-                    imported_id = row.get("TransactionID", "").strip() or None
+                    amount = calculate_net_amount(row)
+                    payee = row.get(COL_PAYEE, "").strip()
+                    notes = row.get(COL_NOTES, "").strip()
+                    imported_id = row.get(COL_ID, "").strip() or None
 
                     reconcile_transaction(
                         actual.session,
@@ -89,30 +107,38 @@ def process_csv(file_path: Path) -> None:
     logger.info("Successfully imported and archived: %s", file_path.name)
 
 
-def is_file_ready(file_path: Path, settle_seconds: int = 2) -> bool:
-    """Ensure the file is no longer actively being written over SMB/NFS."""
-    return (time.time() - file_path.stat().st_mtime) >= settle_seconds
+class CSVEventHandler(FileSystemEventHandler):
+    """Handle new CSV files dropped into the watch directory."""
 
+    def on_created(self, event) -> None:
+        if event.is_directory:
+            return
 
-def watch_folder() -> None:
-    """Continuously poll the watch directory for new CSV files."""
-    WATCH_DIR.mkdir(parents=True, exist_ok=True)
-    logger.info("Watching %s every %d seconds...", WATCH_DIR, POLL_INTERVAL)
+        file_path = Path(event.src_path)
+        if file_path.suffix.lower() != ".csv":
+            return
 
-    while True:
-        for file_path in sorted(WATCH_DIR.glob("*.csv")):
-            if not is_file_ready(file_path):
-                continue
-
-            try:
-                process_csv(file_path)
-            except Exception as err:
-                logger.error("Error processing %s: %s", file_path.name, err)
-                ERROR_DIR.mkdir(exist_ok=True)
+        # Brief pause so SMB/browser finishes writing the file before reading
+        time.sleep(1.5)
+        try:
+            process_csv(file_path)
+        except Exception as err:
+            logger.error("Error processing %s: %s", file_path.name, err)
+            ERROR_DIR.mkdir(exist_ok=True)
+            if file_path.exists():
                 shutil.move(str(file_path), str(ERROR_DIR / file_path.name))
-
-        time.sleep(POLL_INTERVAL)
 
 
 if __name__ == "__main__":
-    watch_folder()
+    WATCH_DIR.mkdir(parents=True, exist_ok=True)
+    observer = Observer()
+    observer.schedule(CSVEventHandler(), str(WATCH_DIR), recursive=False)
+    observer.start()
+    logger.info("Watchdog actively listening on %s...", WATCH_DIR)
+
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        observer.stop()
+    observer.join()
