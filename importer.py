@@ -127,7 +127,8 @@ def process_csv(file_path: Path) -> None:
                     )
                 except (KeyError, ValueError, InvalidOperation) as err:
                     raise ValueError(f"Failed parsing row {row_num}: {err}") from err
-
+                    
+        actual.run_rules()
         actual.commit()
 
     ARCHIVE_DIR.mkdir(exist_ok=True)
