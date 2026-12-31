@@ -73,6 +73,7 @@ def process_csv(file_path: Path) -> None:
         password=PASSWORD,
         file=BUDGET_NAME,
         encryption_password=ENCRYPTION_PASSWORD,
+        cert=False,
     ) as actual:
         with file_path.open(mode="r", encoding="utf-8-sig") as csv_file:
             reader = csv.DictReader(csv_file, delimiter=CSV_DELIMITER)
