@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import logging
 import os
 import shutil
@@ -39,7 +40,29 @@ COL_ID = os.getenv("COL_ID", "TransactionID")
 WATCH_DIR = Path("/imports")
 ARCHIVE_DIR = WATCH_DIR / "archive"
 ERROR_DIR = WATCH_DIR / "errors"
+STATE_FILE = WATCH_DIR / ".processed_files"
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "30"))
+
+
+def get_file_fingerprint(file_path: Path) -> str:
+    """Create a unique fingerprint from filename and file contents."""
+    hasher = hashlib.sha256()
+    hasher.update(file_path.name.encode("utf-8"))
+    hasher.update(file_path.read_bytes())
+    return hasher.hexdigest()
+
+
+def load_processed_hashes() -> set[str]:
+    """Load hashes of files that have already been copied to archive or errors."""
+    if not STATE_FILE.exists():
+        return set()
+    return set(STATE_FILE.read_text(encoding="utf-8").splitlines())
+
+
+def mark_as_processed(file_hash: str) -> None:
+    """Record a file's hash so it isn't re-processed on subsequent polls."""
+    with STATE_FILE.open(mode="a", encoding="utf-8") as f:
+        f.write(f"{file_hash}\n")
 
 
 def parse_decimal(raw_value: str | None) -> Decimal:
@@ -108,8 +131,8 @@ def process_csv(file_path: Path) -> None:
         actual.commit()
 
     ARCHIVE_DIR.mkdir(exist_ok=True)
-    shutil.move(str(file_path), str(ARCHIVE_DIR / file_path.name))
-    logger.info("Successfully imported and archived: %s", file_path.name)
+    shutil.copy2(str(file_path), str(ARCHIVE_DIR / file_path.name))
+    logger.info("Successfully imported and copied to archive: %s", file_path.name)
 
 
 def is_file_ready(file_path: Path, settle_seconds: int = 2) -> bool:
@@ -120,11 +143,16 @@ def is_file_ready(file_path: Path, settle_seconds: int = 2) -> bool:
 def watch_folder() -> None:
     """Continuously poll the watch directory for new CSV files."""
     WATCH_DIR.mkdir(parents=True, exist_ok=True)
+    processed_hashes = load_processed_hashes()
     logger.info("Polling %s every %d seconds...", WATCH_DIR, POLL_INTERVAL)
 
     while True:
         for file_path in sorted(WATCH_DIR.glob("*.csv")):
             if not is_file_ready(file_path):
+                continue
+
+            file_hash = get_file_fingerprint(file_path)
+            if file_hash in processed_hashes:
                 continue
 
             try:
@@ -133,7 +161,10 @@ def watch_folder() -> None:
                 logger.error("Error processing %s: %s", file_path.name, err)
                 ERROR_DIR.mkdir(exist_ok=True)
                 if file_path.exists():
-                    shutil.move(str(file_path), str(ERROR_DIR / file_path.name))
+                    shutil.copy2(str(file_path), str(ERROR_DIR / file_path.name))
+
+            processed_hashes.add(file_hash)
+            mark_as_processed(file_hash)
 
         time.sleep(POLL_INTERVAL)
 
