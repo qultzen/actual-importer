@@ -9,8 +9,6 @@ from pathlib import Path
 
 from actual import Actual
 from actual.queries import reconcile_transaction
-from watchdog.events import FileSystemEventHandler
-from watchdog.observers import Observer
 
 # Configure standard logging for Docker stdout
 logging.basicConfig(
@@ -37,9 +35,11 @@ COL_INFLOW = os.getenv("COL_INFLOW", "Inflow")
 COL_OUTFLOW = os.getenv("COL_OUTFLOW", "Outflow")
 COL_ID = os.getenv("COL_ID", "TransactionID")
 
+# Polling configuration
 WATCH_DIR = Path("/imports")
 ARCHIVE_DIR = WATCH_DIR / "archive"
 ERROR_DIR = WATCH_DIR / "errors"
+POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "30"))
 
 
 def parse_decimal(raw_value: str | None) -> Decimal:
@@ -78,6 +78,10 @@ def process_csv(file_path: Path) -> None:
             reader = csv.DictReader(csv_file, delimiter=CSV_DELIMITER)
 
             for row_num, row in enumerate(reader, start=2):
+                # Skip empty trailing rows
+                if not row.get(COL_DATE, "").strip():
+                    continue
+
                 try:
                     tx_date = datetime.strptime(
                         row[COL_DATE].strip(), DATE_FORMAT
@@ -107,38 +111,31 @@ def process_csv(file_path: Path) -> None:
     logger.info("Successfully imported and archived: %s", file_path.name)
 
 
-class CSVEventHandler(FileSystemEventHandler):
-    """Handle new CSV files dropped into the watch directory."""
+def is_file_ready(file_path: Path, settle_seconds: int = 2) -> bool:
+    """Ensure the file is no longer actively being written over SMB/NFS."""
+    return (time.time() - file_path.stat().st_mtime) >= settle_seconds
 
-    def on_created(self, event) -> None:
-        if event.is_directory:
-            return
 
-        file_path = Path(event.src_path)
-        if file_path.suffix.lower() != ".csv":
-            return
+def watch_folder() -> None:
+    """Continuously poll the watch directory for new CSV files."""
+    WATCH_DIR.mkdir(parents=True, exist_ok=True)
+    logger.info("Polling %s every %d seconds...", WATCH_DIR, POLL_INTERVAL)
 
-        # Brief pause so SMB/browser finishes writing the file before reading
-        time.sleep(1.5)
-        try:
-            process_csv(file_path)
-        except Exception as err:
-            logger.error("Error processing %s: %s", file_path.name, err)
-            ERROR_DIR.mkdir(exist_ok=True)
-            if file_path.exists():
-                shutil.move(str(file_path), str(ERROR_DIR / file_path.name))
+    while True:
+        for file_path in sorted(WATCH_DIR.glob("*.csv")):
+            if not is_file_ready(file_path):
+                continue
+
+            try:
+                process_csv(file_path)
+            except Exception as err:
+                logger.error("Error processing %s: %s", file_path.name, err)
+                ERROR_DIR.mkdir(exist_ok=True)
+                if file_path.exists():
+                    shutil.move(str(file_path), str(ERROR_DIR / file_path.name))
+
+        time.sleep(POLL_INTERVAL)
 
 
 if __name__ == "__main__":
-    WATCH_DIR.mkdir(parents=True, exist_ok=True)
-    observer = Observer()
-    observer.schedule(CSVEventHandler(), str(WATCH_DIR), recursive=False)
-    observer.start()
-    logger.info("Watchdog actively listening on %s...", WATCH_DIR)
-
-    try:
-        while True:
-            time.sleep(3600)
-    except KeyboardInterrupt:
-        observer.stop()
-    observer.join()
+    watch_folder()
